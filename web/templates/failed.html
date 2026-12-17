@@ -151,13 +151,13 @@ async function crawlAgain(id, btn) {
   }
 }
 
-// 恢复一个被暂停的站点
+// 恢复一个被暂停的站点（手动暂停或连续失败自动暂停）
 async function resumeSite(id, btn) {
   btn.disabled = true;
   btn.textContent = '…';
   try {
     await api(`/api/sites/${id}/resume`, { method: 'POST' });
-    showToast('已恢复采集，将按正常频率重试');
+    showToast('已恢复采集，将按站点的恢复策略继续');
     setTimeout(() => location.reload(), 800);
   } catch (e) {
     showToast(e.message, false);
@@ -184,6 +184,12 @@ async function pollCrawlStatus(btn, tries = 0) {
       showToast('抓取失败：' + (s.error || '未知原因'), false);
       btn.disabled = false;
       btn.textContent = '重试';
+      return;
+    }
+    if (s.state === 'paused') {
+      // 触发后站点被暂停：本次不抓，刷新后展示「已暂停采集」
+      showToast(s.error || '站点已暂停采集，本次抓取已取消', false);
+      setTimeout(() => location.reload(), 800);
       return;
     }
     if (s.state === 'done') {

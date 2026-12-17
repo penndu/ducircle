@@ -70,6 +70,14 @@ async def trigger_crawl(
     # 避免将来有人改成内存对象时把 None 误判为已停用
     if site.active is False:
         raise HTTPException(status_code=400, detail="站点已停用，请先启用")
+    # 站点级暂停期间不再发起新采集（定时、批量与手动触发一致跳过），
+    # 返回 409 并给出原因，让用户知道该先恢复采集。
+    if site.paused:
+        reason = site.paused_reason or "已暂停采集"
+        raise HTTPException(
+            status_code=409,
+            detail=f"站点已暂停采集，请先恢复后再抓取（{reason}）",
+        )
 
     background.add_task(_run_crawl, user.id, site_id)
 
@@ -87,7 +95,7 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
     import logging
 
     logger = logging.getLogger("ducircle.admin")
-    from app.services.crawl_service import crawl_single_site
+    from app.services.crawl_service import SitePausedError, crawl_single_site
     from app.services.crawl_status import set_single_status
 
     await set_single_status(
@@ -95,24 +103,21 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
     )
     try:
         result = await crawl_single_site(user_id, site_id)
-        await set_single_status(
-            user_id,
-            {
-                "state": "done",
-                "crawled": 1 if result.status == "success" else 0,
-                # 用 new_posts（真正新增的），不是 post_count（本次抓到的）。
-                # 重复抓取时抓到 10 篇但新增 0 篇，报「新增 10 篇」是误导。
-                "new_posts": result.new_posts or 0,
-                "failed": 0 if result.status == "success" else 1,
-                "error": result.error,
-            },
-        )
-        logger.info(
-            "手动抓取完成：site=%d status=%s strategy=%s posts=%d new=%d",
-            site_id, result.status, result.strategy, result.post_count,
-            result.new_posts,
-        )
     except Exception as exc:  # noqa: BLE001
+        # 触发后、执行前站点被暂停：不算失败，明确告知本次已跳过
+        if isinstance(exc, SitePausedError):
+            logger.info("手动抓取跳过：site=%d 已暂停", site_id)
+            await set_single_status(
+                user_id,
+                {
+                    "state": "paused",
+                    "crawled": 0,
+                    "new_posts": 0,
+                    "failed": 0,
+                    "error": str(exc),
+                },
+            )
+            return
         logger.exception("手动抓取失败：site=%d", site_id)
         await set_single_status(
             user_id,
@@ -124,6 +129,25 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
                 "error": f"{type(exc).__name__}: {exc}",
             },
         )
+        return
+
+    await set_single_status(
+        user_id,
+        {
+            "state": "done",
+            "crawled": 1 if result.status == "success" else 0,
+            # 用 new_posts（真正新增的），不是 post_count（本次抓到的）。
+            # 重复抓取时抓到 10 篇但新增 0 篇，报「新增 10 篇」是误导。
+            "new_posts": result.new_posts or 0,
+            "failed": 0 if result.status == "success" else 1,
+            "error": result.error,
+        },
+    )
+    logger.info(
+        "手动抓取完成：site=%d status=%s strategy=%s posts=%d new=%d",
+        site_id, result.status, result.strategy, result.post_count,
+        result.new_posts,
+    )
 
 
 @router.post("/crawl/all", response_model=CrawlTriggerResponse, summary="立即抓取全部站点")

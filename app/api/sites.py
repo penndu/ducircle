@@ -50,6 +50,8 @@ class SiteUpdate(BaseModel):
     note: str | None = None
     active: bool | None = None
     crawl_interval_hours: int | None = Field(default=None, ge=1, le=168)
+    # 站点级恢复策略：continue 从暂停位置继续；restart 按配置重新开始
+    resume_mode: Literal["continue", "restart"] | None = None
 
 
 class SiteOut(BaseModel):
@@ -66,10 +68,17 @@ class SiteOut(BaseModel):
     error: bool
     error_message: str | None
     consecutive_failures: int
-    # 暂停采集：连续失败过多后自动置位，需手动恢复
+    # 暂停采集：连续失败过多后自动置位，或由用户手动暂停，需手动恢复
     paused: bool = False
     paused_at: datetime | None = None
     paused_reason: str | None = None
+    # 暂停来源：manual（用户手动）/ auto（连续失败自动）
+    pause_source: str | None = None
+    # 恢复策略：continue（从暂停位置继续）/ restart（按配置重新开始）
+    resume_mode: str = "restart"
+    # 当前抓取间隔（小时）。失败降频或用户配置都会改变它，
+    # 恢复策略 continue 时保留，restart 时重置为 12。
+    crawl_interval_hours: int = 12
     last_crawled_at: datetime | None
     last_success_at: datetime | None
     post_count: int = 0
@@ -247,25 +256,54 @@ async def update_site(
     return SiteOut.model_validate(site)
 
 
+class ResumeIn(BaseModel):
+    """恢复采集的选项。
+
+    mode 不传时按站点配置的 resume_mode 执行。
+    """
+
+    mode: Literal["continue", "restart"] | None = None
+
+
 @router.post("/{site_id}/resume", response_model=SiteOut, summary="恢复采集")
 async def resume_site(
-    site_id: int, user: CurrentUserSession, db: DbSession
+    site_id: int,
+    user: CurrentUserSession,
+    db: DbSession,
+    payload: ResumeIn | None = None,
 ) -> SiteOut:
-    """恢复一个被暂停的站点。
+    """恢复一个被暂停的站点（手动暂停或连续失败自动暂停）。
 
-    暂停的成因是「连续失败太多次」，可能已经过时——
-    用户可能换了 RSS 地址、改了域名，或者站点本身修好了。
-    恢复时清零失败计数，让它从正常频率重新开始试。
+    恢复策略由站点的 ``resume_mode`` 决定（可在请求里用 ``mode`` 覆盖并记住）：
+
+    - ``continue``：从暂停位置继续。只清暂停标记，保留失败计数、
+      错误信息与抓取间隔，下一次调度仍按原有计划判断是否到期。
+    - ``restart``（默认）：按配置重新开始。清零失败计数与错误标记，
+      抓取间隔恢复为默认 12 小时。
+
+    重复恢复幂等：本来就没暂停时不会改写失败计数等状态。
     """
     site = await _get_site_or_404(db, site_id)
+    mode = (payload.mode if payload is not None else None) or (
+        site.resume_mode or "restart"
+    )
+    # 把本次选择记为站点的默认恢复策略，下次不用再传
+    site.resume_mode = mode
 
+    was_paused = bool(site.paused)
     site.paused = False
     site.paused_at = None
     site.paused_reason = None
-    site.consecutive_failures = 0
-    site.error = False
-    site.error_message = None
-    site.crawl_interval_hours = 12
+    site.pause_source = None
+
+    if mode == "restart" and was_paused:
+        site.consecutive_failures = 0
+        site.error = False
+        site.error_message = None
+        site.crawl_interval_hours = 12
+    # continue：只解除暂停，保留失败计数、错误信息与抓取间隔，
+    # 下一次调度仍按原有计划判断是否到期（即从暂停位置继续）。
+    # 未暂停时重复调用是幂等操作，不改写失败计数等状态。
 
     await db.flush()
     return SiteOut.model_validate(site)
@@ -277,14 +315,26 @@ async def pause_site(
 ) -> SiteOut:
     """手动暂停一个站点。
 
-    用户主动暂停的站点不该被「连续失败自动暂停」覆盖，
-    也不该在恢复时被意外打开——但恢复是显式操作，所以没问题。
+    暂停后该站点不再被任何路径触发新的采集：定时调度、批量采集、
+    手动「立即抓取」都会跳过它（手动触发会返回 409 提示先恢复）。
+    已经发出请求的在途抓取会正常完成并落库，不会因暂停丢数据，
+    也不会把手动暂停自动解除。
+
+    重复暂停幂等：已暂停时保留首次的暂停时间与原因。
     """
     site = await _get_site_or_404(db, site_id)
 
-    site.paused = True
-    site.paused_at = datetime.now()
-    site.paused_reason = "用户手动暂停采集"
+    if not site.paused:
+        site.paused = True
+        site.paused_at = datetime.now()
+        site.paused_reason = "用户手动暂停采集"
+        site.pause_source = "manual"
+    elif site.pause_source != "manual":
+        # 自动暂停的站点上用户又主动点了暂停：升级为手动暂停，
+        # 避免后续一次成功抓取把用户明确的暂停意图自动解除。
+        # 保留首次进入暂停的时间。
+        site.paused_reason = "用户手动暂停采集"
+        site.pause_source = "manual"
 
     await db.flush()
     return SiteOut.model_validate(site)

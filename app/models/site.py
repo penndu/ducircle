@@ -65,14 +65,21 @@ class Site(Base, TimestampMixin, SoftDeleteMixin):
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0,
                                                       nullable=False)
 
-    # 暂停采集。连续失败超过阈值（PAUSE_AFTER_FAILURES）后置位，
-    # 定时抓取会跳过它，必须由用户手动恢复。
+    # 暂停采集。连续失败超过阈值（PAUSE_AFTER_FAILURES）后自动置位，
+    # 定时抓取会跳过它，必须由用户手动恢复；用户也可以手动暂停任意站点。
     #
     # 为什么不用 active 表达：active=False 是用户主动停用，
     # 语义不同——不该在恢复时把用户自己关的站点打开。
     paused: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     paused_reason: Mapped[str | None] = mapped_column(Text, default=None)
+    # 暂停来源：manual（用户手动暂停）/ auto（连续失败自动暂停）。
+    # 抓取成功只自动解除 auto 暂停，手动暂停必须用户显式恢复。
+    pause_source: Mapped[str | None] = mapped_column(String(16), default=None)
+    # 站点级默认恢复策略：continue（从暂停位置继续）/ restart（按配置重新开始）
+    resume_mode: Mapped[str] = mapped_column(
+        String(16), default="restart", nullable=False, server_default="restart"
+    )
 
     last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     last_success_at: Mapped[datetime | None] = mapped_column(

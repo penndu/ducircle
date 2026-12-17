@@ -10,7 +10,8 @@
 {% for site in sites %}
   {"id": {{ site.id }}, "name": {{ site.name | tojson }}, "url": {{ site.url | tojson }},
    "feed_url": {{ (site.feed_url or '') | tojson }}, "note": {{ (site.note or '') | tojson }},
-   "avatar": {{ (site.avatar or '') | tojson }}}{% if not loop.last %},{% endif %}
+   "avatar": {{ (site.avatar or '') | tojson }},
+   "resume_mode": {{ (site.resume_mode or 'restart') | tojson }}}{% if not loop.last %},{% endif %}
 {% endfor %}
 ]
 </script>
@@ -113,6 +114,11 @@
           {% if site.paused %}
           <span class="text-xs px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 shrink-0"
                 title="{{ site.paused_reason or '已暂停采集' }}">已暂停采集</span>
+          {% if site.pause_source == 'manual' %}
+          <span class="text-xs px-1.5 py-0.5 rounded bg-amber-50/60 text-amber-600 shrink-0">手动暂停</span>
+          {% elif site.pause_source == 'auto' %}
+          <span class="text-xs px-1.5 py-0.5 rounded bg-amber-50/60 text-amber-600 shrink-0">自动暂停</span>
+          {% endif %}
           {% elif site.error %}
           <span class="text-xs px-1.5 py-0.5 rounded bg-red-50 text-red-700 shrink-0">抓取失败</span>
           {% elif not site.active %}
@@ -149,6 +155,7 @@
         <p class="text-xs text-amber-700 mt-2 px-2 py-1.5 rounded bg-amber-50 break-words">
           {{ site.paused_reason or '已暂停采集' }}
           {% if site.paused_at %}· 暂停于 {{ site.paused_at | ago }}{% endif %}
+          · 恢复方式：{{ '从暂停位置继续' if site.resume_mode == 'continue' else '按配置重新开始' }}
         </p>
         {% endif %}
 
@@ -161,11 +168,14 @@
         {% if site.paused %}
         <button onclick="resumeSite({{ site.id }}, this)"
                 class="px-2 py-1 rounded text-xs border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                title="恢复自动采集">恢复</button>
+                title="恢复采集（{{ '从暂停位置继续' if site.resume_mode == 'continue' else '按配置重新开始' }}）">恢复</button>
         {% else %}
         <button onclick="crawlNow({{ site.id }}, this)"
                 class="px-2 py-1 rounded text-xs border border-gray-200 hover:bg-gray-50"
                 title="立即抓取">抓取</button>
+        <button onclick="pauseSite({{ site.id }}, this)"
+                class="px-2 py-1 rounded text-xs border border-amber-200 text-amber-700 hover:bg-amber-50"
+                title="暂停该站点的采集（不影响其他站点）">暂停</button>
         {% endif %}
         <button onclick="openEdit({{ site.id }})"
                 class="px-2 py-1 rounded text-xs border border-gray-200 hover:bg-gray-50"
@@ -268,6 +278,14 @@
         <label class="block text-sm text-gray-700 mb-1.5">备注（选填）</label>
         <input id="edit-note" placeholder="给自己看的备忘"
                class="w-full px-3 py-2 rounded border border-gray-300 focus:border-gray-900 focus:outline-none">
+      </div>
+      <div>
+        <label class="block text-sm text-gray-700 mb-1.5">恢复采集方式</label>
+        <select id="edit-resume-mode"
+                class="w-full px-3 py-2 rounded border border-gray-300 bg-white focus:border-gray-900 focus:outline-none text-sm">
+          <option value="restart">按配置重新开始（清零失败次数，按 12 小时间隔）</option>
+          <option value="continue">从暂停位置继续（保留失败次数与抓取计划）</option>
+        </select>
       </div>
       <div class="flex gap-2 pt-1">
         <button type="submit" class="flex-1 py-2.5 rounded bg-gray-900 text-white text-sm hover:bg-gray-700">保存</button>
@@ -553,6 +571,7 @@ function openEdit(siteId) {
   document.getElementById('edit-url').value = site.url || '';
   document.getElementById('edit-feed-url').value = site.feed_url || '';
   document.getElementById('edit-note').value = site.note || '';
+  document.getElementById('edit-resume-mode').value = site.resume_mode || 'restart';
   openModal('edit-modal');
 }
 
@@ -565,6 +584,7 @@ async function submitEdit(e) {
     // 空字符串表示清空 RSS 地址，后端会转成 null
     feed_url: document.getElementById('edit-feed-url').value.trim(),
     note: document.getElementById('edit-note').value.trim(),
+    resume_mode: document.getElementById('edit-resume-mode').value,
   };
   try {
     await api(`/api/sites/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
@@ -605,13 +625,39 @@ async function crawlNow(id, btn) {
   }
 }
 
-// 恢复一个被暂停的站点（连续失败过多后自动暂停）
-async function resumeSite(id, btn) {
+// 暂停单个站点：只影响该站点，不影响其他站点与批量采集任务
+async function pauseSite(id, btn) {
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = '…';
   try {
-    await api(`/api/sites/${id}/resume`, { method: 'POST' });
-    showToast('已恢复采集，将按正常频率重试');
+    await api(`/api/sites/${id}/pause`, { method: 'POST' });
+    showToast('已暂停该站点的采集，不再自动或手动抓取');
+    setTimeout(() => location.reload(), 600);
+  } catch (e) {
+    showToast(e.message, false);
+    btn.disabled = false;
+    btn.textContent = '暂停';
+  }
+}
+
+// 恢复一个被暂停的站点（手动暂停或连续失败过多自动暂停）。
+// 恢复策略取站点配置的 resume_mode：continue 只解除暂停（保留失败计数
+// 与抓取计划，从暂停位置继续）；restart 清零失败状态按配置重新开始。
+// 不传 mode 时由后端按站点 resume_mode 执行。
+async function resumeSite(id, btn, mode) {
+  btn.disabled = true;
+  btn.textContent = '…';
+  const site = SITE_INDEX.find(s => s.id === id);
+  const chosen = mode || (site && site.resume_mode) || 'restart';
+  try {
+    await api(`/api/sites/${id}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(mode ? { mode } : {}),
+    });
+    showToast(chosen === 'continue'
+      ? '已恢复采集，将从暂停位置继续'
+      : '已恢复采集，将按配置重新开始');
     setTimeout(() => location.reload(), 800);
   } catch (e) {
     showToast(e.message, false);
@@ -638,6 +684,12 @@ async function pollCrawlStatus(id, btn, tries = 0) {
       showToast('抓取失败：' + (s.error || '未知原因'), false);
       btn.disabled = false;
       btn.textContent = '抓取';
+      return;
+    }
+    if (s.state === 'paused') {
+      // 触发后站点被暂停：本次不抓，刷新后展示「已暂停采集」
+      showToast(s.error || '站点已暂停采集，本次抓取已取消', false);
+      setTimeout(() => location.reload(), 800);
       return;
     }
     if (s.state === 'done') {

@@ -28,6 +28,17 @@ from app.core.sql_compat import asc_nulls_first
 logger = logging.getLogger("ducircle.crawl")
 
 
+class SitePausedError(Exception):
+    """站点处于暂停状态，不能发起新的抓取。
+
+    接口层据此返回 409 并提示用户先恢复采集。
+    """
+
+    def __init__(self, reason: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(reason or "站点已暂停采集，请先恢复")
+
+
 class _DetachedSite:
     """脱离 ORM 会话的站点快照。
 
@@ -232,6 +243,11 @@ async def _crawl_one(
             ).scalar_one_or_none()
             if site is None:
                 return {"status": "skipped", "new_posts": 0}
+            # 站点级暂停：不再发起新的抓取。返回 skipped 而不是 paused——
+            # paused 是「批量任务暂停，恢复后要重抓」，站点暂停是用户明确
+            # 不想抓这个站，批量任务里直接记为已跳过，避免原地打转。
+            if site.paused:
+                return {"status": "skipped", "new_posts": 0}
             rules = await crawler.load_rules(db, site)
             site_url = site.url
             site_name = site.name
@@ -318,9 +334,23 @@ async def crawl_single_site(user_id: int, site_id: int) -> CrawlResult:
 
     同样分三段（读站点 → 抓取 → 落库），
     避免网络 IO 期间占着数据库连接。
+
+    站点处于暂停状态时拒绝发起抓取，抛 SitePausedError（接口层转 409）；
+    在途抓取期间被暂停的，本函数仍会正常落库，但不会解除手动暂停。
     """
     settings = get_settings()
     redis = RedisManager.instance().client
+
+    # 先做暂停/存在性预检，再构造抓取客户端：
+    # 暂停的站点连 HTTP 客户端都不该创建，也不可能发出任何请求。
+    async with session_scope() as db, as_tenant_async(user_id):
+        pre = (
+            await db.execute(select(Site).where(Site.id == site_id))
+        ).scalar_one_or_none()
+        if pre is None:
+            raise ValueError("站点不存在")
+        if pre.paused:
+            raise SitePausedError(pre.paused_reason)
 
     async with Crawler(settings, redis=redis) as crawler:
         # 第一段：读站点与规则
@@ -330,6 +360,8 @@ async def crawl_single_site(user_id: int, site_id: int) -> CrawlResult:
             ).scalar_one_or_none()
             if site is None:
                 raise ValueError("站点不存在")
+            if site.paused:
+                raise SitePausedError(site.paused_reason)
 
             rules = await crawler.load_rules(db, site)
             site_url = site.url

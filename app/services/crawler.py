@@ -699,11 +699,14 @@ async def save_crawl_result(session, site: Site, result: CrawlResult) -> int:
         site.last_crawled_at = now
         site.last_success_at = now
         site.crawl_interval_hours = 12
-        # 抓取成功了就不再暂停——用户可能已经手动修好了 RSS 地址
-        if site.paused:
+        # 抓取成功了就不再暂停——用户可能已经手动修好了 RSS 地址。
+        # 但只自动解除「失败自动暂停」：用户手动暂停的站点，即使在途的
+        # 这次抓取成功落库，也必须保持暂停，等用户显式恢复。
+        if site.paused and site.pause_source != "manual":
             site.paused = False
             site.paused_at = None
             site.paused_reason = None
+            site.pause_source = None
     else:
         site.error = result.status == "failed"
         site.error_message = result.error
@@ -721,6 +724,7 @@ async def save_crawl_result(session, site: Site, result: CrawlResult) -> int:
         ):
             site.paused = True
             site.paused_at = now
+            site.pause_source = "auto"
             site.paused_reason = (
                 f"连续失败 {site.consecutive_failures} 次，已暂停采集。"
                 f"最后一次错误：{result.error or '未知'}"
@@ -779,6 +783,9 @@ def should_crawl(site: Site, now: datetime | None = None) -> bool:
     # INSERT 时生效，构造出的对象属性可能是 None。用 `not` 判断会把
     # 「没设过 active」误判成「已停用」，导致站点永远不被抓取。
     if site.active is False:
+        return False
+    # 站点级暂停（手动或连续失败自动）：不再发起新的采集
+    if site.paused:
         return False
     if site.last_crawled_at is None:
         return True
