@@ -324,7 +324,12 @@ async def sites_page(
         sites.append(s)
 
     ctx = await _page_context(request, user, await nav_counts(db), "sites")
-    ctx.update(sites=sites, filter=filter, search=search)
+    # 批量采集任务状态从数据库读（持久化，刷新/重启后一致），
+    # 首屏直接渲染，不依赖前端初次请求是否成功。
+    from app.services import crawl_task
+
+    crawl_init = await crawl_task.get_task_snapshot(user.id)
+    ctx.update(sites=sites, filter=filter, search=search, crawl_init=crawl_init)
     return render(request, "sites.html", ctx)
 
 

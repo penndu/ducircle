@@ -25,6 +25,7 @@
 .ds-banner.hidden{display:none}
 .ds-banner.running{background:var(--ds-brand-soft);border-color:#d5e9de;color:var(--ds-brand-dark)}
 .ds-banner.failed{background:#fdf2f0;border-color:#f4d8d2;color:var(--ds-danger)}
+.ds-banner.paused{background:#fffaf0;border-color:#f2e2bd;color:#8a6414}
 .ds-banner-dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex-shrink:0}
 .ds-banner.running .ds-banner-dot{animation:ds-pulse 1.3s ease-in-out infinite}
 @keyframes ds-pulse{50%{opacity:.28}}
@@ -489,7 +490,9 @@ function setCrawling(on) {
     : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 11-3-6.7"/><path d="M21 4v5h-5"/></svg> 立即抓取全部';
 }
 
-// 打开页面先读一次状态：上次抓取的结果、或仍在跑的任务，都要看得见。
+// 打开页面先读一次状态：上次抓取的结果、或仍在跑/已暂停的任务，都要看得见。
+// 批量采集任务的状态真源是后端数据库，这里只画状态并轮询；
+// 暂停/恢复的操作入口在友链管理页。
 async function initCrawlStatus() {
   try {
     const s = await api('/api/admin/crawl-status');
@@ -498,6 +501,14 @@ async function initCrawlStatus() {
       setCrawling(true);
       showBanner('正在抓取站点，完成后会自动刷新数据', 'running');
       pollCrawlStatus();
+    } else if (s.state === 'paused') {
+      // 已暂停：按钮恢复可点（重新开始会接着跑剩余站点），但不再自动轮询刷新页面
+      setCrawling(false);
+      const done = s.done || 0, total = s.total || 0;
+      showBanner(
+        `采集已暂停（已处理 ${done} / ${total} 个站点），` +
+        '可在「友链管理」页恢复采集', 'paused'
+      );
     } else if (s.state === 'done') {
       showBanner('上次抓取：成功 ' + (s.crawled || 0) + ' 个站点，新增 ' + (s.new_posts || 0) + ' 篇', '');
     } else if (s.state === 'failed') {
@@ -598,10 +609,21 @@ async function pollCrawlStatus(tries = 0) {
   try {
     const s = await api('/api/admin/crawl-status');
     if (s.state === 'running') {
+      const done = s.done || 0, total = s.total || 0;
+      showBanner(`正在抓取站点，已完成 ${done} / ${total} 个`, 'running');
       setTimeout(() => pollCrawlStatus(tries + 1), 2000);
       return;
     }
     setCrawling(false);
+    if (s.state === 'paused') {
+      // 暂停不再算「进行中」：停下轮询，提示去友链管理页恢复
+      const done = s.done || 0, total = s.total || 0;
+      showBanner(
+        `采集已暂停（已处理 ${done} / ${total} 个站点），` +
+        '可在「友链管理」页恢复采集', 'paused'
+      );
+      return;
+    }
     if (s.state === 'failed') {
       showBanner('抓取失败：' + (s.error || '未知原因'), 'failed');
       showToast('抓取失败：' + (s.error || '未知原因'), false);

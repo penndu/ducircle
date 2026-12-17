@@ -2,6 +2,7 @@
 
 from app.models.ai_config import AIProviderConfig
 from app.models.base import Base
+from app.models.crawl_task import CrawlTask
 from app.models.post import AIQuotaLog, CrawlLog, Post
 from app.models.redeem import RedeemBatch, RedeemCode
 from app.models.site import (
@@ -30,6 +31,7 @@ __all__ = [
     "LinkPage",
     "Post",
     "CrawlLog",
+    "CrawlTask",
     "AIQuotaLog",
     "RedeemBatch",
     "RedeemCode",

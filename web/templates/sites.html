@@ -21,6 +21,56 @@
           class="px-3 py-2 rounded bg-gray-900 text-white text-sm hover:bg-gray-700">添加友链</button>
 </div>
 
+{# ---- 批量采集任务状态（服务端按持久化状态首屏渲染，JS 接管轮询） ---- #}
+{% set cs = crawl_init.state %}
+<div id="crawl-panel"
+     class="bg-white rounded-lg border p-4 mb-4 {% if cs == 'paused' %}border-amber-200{% elif cs == 'running' %}border-green-200{% elif cs == 'failed' %}border-red-200{% else %}border-gray-200{% endif %}"
+     data-state="{{ cs }}">
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <div class="flex items-center gap-2 min-w-0 flex-wrap">
+      <span id="crawl-dot"
+            class="w-2 h-2 rounded-full shrink-0 {% if cs == 'paused' %}bg-amber-500{% elif cs == 'running' %}bg-green-600{% elif cs == 'failed' %}bg-red-600{% else %}bg-gray-300{% endif %}"></span>
+      <span id="crawl-state-label" class="text-sm font-medium text-gray-900">
+        {% if cs == 'running' %}采集进行中
+        {% elif cs == 'paused' %}已暂停
+        {% elif cs == 'done' %}已完成
+        {% elif cs == 'failed' %}采集失败
+        {% else %}尚未开始采集{% endif %}
+      </span>
+      <span id="crawl-state-detail" class="text-xs text-gray-500">
+        {% if cs == 'running' %}已处理 {{ crawl_init.done }} / {{ crawl_init.total }} 个站点，剩余 {{ crawl_init.remaining }} 个
+        {% elif cs == 'paused' %}已处理 {{ crawl_init.done }} / {{ crawl_init.total }} 个站点，剩余 {{ crawl_init.remaining }} 个待恢复后继续
+        {% elif cs == 'done' %}上次采集：成功 {{ crawl_init.crawled }} 个站点，新增 {{ crawl_init.new_posts }} 篇
+        {% elif cs == 'failed' %}{{ crawl_init.error or '未知原因' }}
+        {% else %}点击「立即采集全部」开始采集所有友链{% endif %}
+      </span>
+    </div>
+    <div class="flex gap-1.5 shrink-0">
+      <button id="crawl-start-btn" onclick="startCrawlAll()"
+              class="px-3 py-1.5 rounded text-xs border border-gray-200 hover:bg-gray-50 {% if cs == 'running' or cs == 'paused' %}hidden{% endif %}">
+        {% if cs == 'done' or cs == 'failed' %}重新采集全部{% else %}立即采集全部{% endif %}
+      </button>
+      <button id="crawl-pause-btn" onclick="pauseCrawl()"
+              class="px-3 py-1.5 rounded text-xs border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 {% if cs != 'running' %}hidden{% endif %}">
+        暂停采集
+      </button>
+      <button id="crawl-resume-btn" onclick="resumeCrawl()"
+              class="px-3 py-1.5 rounded text-xs border border-green-300 bg-green-50 text-green-800 hover:bg-green-100 {% if cs != 'paused' %}hidden{% endif %}">
+        恢复采集
+      </button>
+    </div>
+  </div>
+  <div id="crawl-progress" class="mt-3 {% if cs != 'running' and cs != 'paused' %}hidden{% endif %}">
+    <div class="h-1.5 rounded bg-gray-100 overflow-hidden">
+      <div id="crawl-progress-bar" class="h-full bg-green-600 transition-all"
+           style="width:{% if crawl_init.total %}{{ (crawl_init.done / crawl_init.total * 100) | round | int }}{% else %}0{% endif %}%"></div>
+    </div>
+    <p id="crawl-progress-text" class="text-xs text-gray-400 mt-1.5">
+      {% if cs == 'paused' %}已暂停采集：已采集的数据不受影响，恢复后从上次中断的站点继续{% else %}暂停后不会再发起新的站点抓取，已采集的数据不受影响{% endif %}
+    </p>
+  </div>
+</div>
+
 {# ---- 筛选 ---- #}
 <div class="flex flex-wrap gap-2 mb-4">
   <button onclick="setFilter('all')"
@@ -346,6 +396,139 @@ let currentSiteId = null;
 // 用 JSON 块输出而不是 Jinja 的 tojson——后者对 ORM 对象不友好。
 const SITE_INDEX = JSON.parse(document.getElementById('site-index').textContent);
 
+// ---- 批量采集任务：状态展示 / 暂停 / 恢复 ----
+// 状态真源在后端数据库（刷新后一致），这里只负责把状态画出来并轮询。
+let crawlPollTimer = null;
+let crawlState = document.getElementById('crawl-panel').dataset.state || 'idle';
+
+const CRAWL_STATE_TEXT = {
+  idle: '尚未开始采集', running: '采集进行中', paused: '已暂停',
+  done: '已完成', failed: '采集失败',
+};
+
+function renderCrawlState(s) {
+  const state = (s && s.state) || 'idle';
+  crawlState = state;
+  const panel = document.getElementById('crawl-panel');
+  const label = document.getElementById('crawl-state-label');
+  const detail = document.getElementById('crawl-state-detail');
+  const dot = document.getElementById('crawl-dot');
+  const bar = document.getElementById('crawl-progress-bar');
+  const ptext = document.getElementById('crawl-progress-text');
+  const startBtn = document.getElementById('crawl-start-btn');
+  const pauseBtn = document.getElementById('crawl-pause-btn');
+  const resumeBtn = document.getElementById('crawl-resume-btn');
+  const progress = document.getElementById('crawl-progress');
+
+  panel.className = 'bg-white rounded-lg border p-4 mb-4 ' + ({
+    running: 'border-green-200',
+    paused: 'border-amber-200',
+    failed: 'border-red-200',
+  }[state] || 'border-gray-200');
+  panel.dataset.state = state;
+  label.textContent = CRAWL_STATE_TEXT[state] || '尚未开始采集';
+  dot.className = 'w-2 h-2 rounded-full shrink-0 ' + ({
+    running: 'bg-green-600', paused: 'bg-amber-500',
+    failed: 'bg-red-600',
+  }[state] || 'bg-gray-300');
+
+  const total = s.total || 0;
+  const done = s.done || 0;
+  const remaining = Math.max(total - done, 0);
+  if (state === 'running') {
+    detail.textContent = `已处理 ${done} / ${total} 个站点，剩余 ${remaining} 个`;
+    ptext.textContent = '暂停后不会再发起新的站点抓取，已采集的数据不受影响';
+  } else if (state === 'paused') {
+    detail.textContent = `已处理 ${done} / ${total} 个站点，剩余 ${remaining} 个待恢复后继续`;
+    ptext.textContent = '已暂停采集：已采集的数据不受影响，恢复后从上次中断的站点继续';
+  } else if (state === 'done') {
+    detail.textContent = `上次采集：成功 ${s.crawled || 0} 个站点，新增 ${s.new_posts || 0} 篇`;
+  } else if (state === 'failed') {
+    detail.textContent = s.error || '未知原因';
+  } else {
+    detail.textContent = '点击「立即采集全部」开始采集所有友链';
+  }
+
+  startBtn.classList.toggle('hidden', state === 'running' || state === 'paused');
+  startBtn.textContent = (state === 'done' || state === 'failed') ? '重新采集全部' : '立即采集全部';
+  startBtn.disabled = false;
+  pauseBtn.classList.toggle('hidden', state !== 'running');
+  pauseBtn.disabled = false;
+  pauseBtn.textContent = '暂停采集';
+  resumeBtn.classList.toggle('hidden', state !== 'paused');
+  resumeBtn.disabled = false;
+  resumeBtn.textContent = '恢复采集';
+
+  progress.classList.toggle('hidden', state !== 'running' && state !== 'paused');
+  bar.style.width = total ? Math.min(100, Math.round(done / total * 100)) + '%' : '0%';
+}
+
+function scheduleCrawlPoll(ms) {
+  if (crawlPollTimer) clearTimeout(crawlPollTimer);
+  crawlPollTimer = setTimeout(refreshCrawlStatus, ms);
+}
+
+async function refreshCrawlStatus(showError = false) {
+  try {
+    const s = await api('/api/admin/crawl-status');
+    renderCrawlState(s || {state: 'idle'});
+    if (crawlState === 'running') scheduleCrawlPoll(2000);
+    else if (crawlState === 'paused') scheduleCrawlPoll(4000);
+    return s;
+  } catch (e) {
+    if (showError) showToast('状态刷新失败，稍后重试', false);
+    scheduleCrawlPoll(5000);
+    return null;
+  }
+}
+
+async function startCrawlAll() {
+  const startBtn = document.getElementById('crawl-start-btn');
+  startBtn.disabled = true;
+  try {
+    const data = await api('/api/admin/crawl/all', { method: 'POST' });
+    showToast(data.message || '已触发');
+    await refreshCrawlStatus();
+  } catch (e) {
+    showToast(e.message, false);
+    startBtn.disabled = false;
+    // 状态可能已经变了（比如刚好采集完）：刷新一次界面再提示
+    await refreshCrawlStatus();
+  }
+}
+
+async function pauseCrawl() {
+  const btn = document.getElementById('crawl-pause-btn');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '暂停中…';
+  try {
+    const data = await api('/api/admin/crawl/pause', { method: 'POST' });
+    showToast(data.message || '已暂停采集');
+  } catch (e) {
+    showToast(e.message, false);
+  }
+  await refreshCrawlStatus(true);
+}
+
+async function resumeCrawl() {
+  const btn = document.getElementById('crawl-resume-btn');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '恢复中…';
+  try {
+    const data = await api('/api/admin/crawl/resume', { method: 'POST' });
+    showToast(data.message || '已恢复采集');
+  } catch (e) {
+    showToast(e.message, false);
+  }
+  await refreshCrawlStatus(true);
+}
+
+// 页面加载后主动拉一次状态：服务端已渲染过首屏，这里负责接管轮询
+// （刷新时如果任务正在跑/已暂停，会继续更新进度）。
+refreshCrawlStatus();
+
 function setFilter(f) {
   const url = new URL(location.href);
   if (f === 'all') url.searchParams.delete('filter');
@@ -437,9 +620,7 @@ async function resumeSite(id, btn) {
   }
 }
 
-// 等后台任务真正跑完再刷新，并如实反馈结果。
-// 之前固定 2 秒后刷新——抓取慢的时候页面还是旧数据，
-// 用户会以为「点了没反应」。
+// 单站「抓取」按钮自己轮询单站状态（与批量采集任务的暂停/恢复互不干扰）
 async function pollCrawlStatus(id, btn, tries = 0) {
   if (tries > 60) {
     showToast('抓取仍在进行，稍后刷新页面查看', false);
@@ -448,7 +629,7 @@ async function pollCrawlStatus(id, btn, tries = 0) {
     return;
   }
   try {
-    const s = await api('/api/admin/crawl-status');
+    const s = await api('/api/admin/site-crawl-status');
     if (s.state === 'running') {
       setTimeout(() => pollCrawlStatus(id, btn, tries + 1), 2000);
       return;

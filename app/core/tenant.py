@@ -32,6 +32,8 @@ TENANT_TABLES: frozenset[str] = frozenset(
         "site_rules",
         "posts",
         "crawl_logs",
+        # 批量采集任务（暂停/恢复的状态与剩余站点）——按用户隔离
+        "crawl_tasks",
         "tags",
         "site_tags",
         "blacklist",

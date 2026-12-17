@@ -204,9 +204,23 @@ async def _crawl_user_sites(
 
 
 async def _crawl_one(
-    crawler: Crawler, db_factory, site_id: int, redis, per_user: Semaphore
+    crawler: Crawler,
+    db_factory,
+    site_id: int,
+    redis,
+    per_user: Semaphore,
+    control=None,
 ) -> dict:
-    """抓取单个站点。每个站点独立会话、独立事务，单站失败不影响其他站点。"""
+    """抓取单个站点。每个站点独立会话、独立事务，单站失败不影响其他站点。
+
+    control 是可选的任务暂停检查器（见 crawl_task._PauseControl）：
+    在真正开始抓取前检查一次，若任务已暂停则返回 status="paused" 且
+    不发起网络请求、不写库——调用方会把该站点留在待抓列表里，恢复后续跑。
+    不传 control（定时任务、批量定时抓取）时行为与原来完全一致。
+    """
+    if control is not None and await control.is_paused():
+        return {"status": "paused", "new_posts": 0}
+
     if not await per_user.acquire(redis):
         return {"status": "skipped", "new_posts": 0}
 
@@ -224,6 +238,10 @@ async def _crawl_one(
             site_user_id = site.user_id
             site_feed_url = site.feed_url
 
+        # 已暂停就不再发起新的网络抓取（读源信息这一步很轻，不做也无妨）
+        if control is not None and await control.is_paused():
+            return {"status": "paused", "new_posts": 0}
+
         # 第二段：真正抓取（网络 IO，不占用数据库连接）
         result = await crawler.crawl_site_with_loaded_rules(
             _DetachedSite(
@@ -233,6 +251,8 @@ async def _crawl_one(
         )
 
         # 第三段：落库（短会话）
+        # 注意：即使抓取期间用户点了暂停，这一站已经发出去的请求也让它
+        # 正常落库——已采集的数据不能因为暂停而丢掉。
         async with db_factory() as db:
             site = (
                 await db.execute(select(Site).where(Site.id == site_id))

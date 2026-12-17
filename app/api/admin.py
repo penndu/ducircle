@@ -88,14 +88,14 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
 
     logger = logging.getLogger("ducircle.admin")
     from app.services.crawl_service import crawl_single_site
-    from app.services.crawl_status import set_status
+    from app.services.crawl_status import set_single_status
 
-    await set_status(
+    await set_single_status(
         user_id, {"state": "running", "crawled": 0, "new_posts": 0, "failed": 0}
     )
     try:
         result = await crawl_single_site(user_id, site_id)
-        await set_status(
+        await set_single_status(
             user_id,
             {
                 "state": "done",
@@ -114,7 +114,7 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("手动抓取失败：site=%d", site_id)
-        await set_status(
+        await set_single_status(
             user_id,
             {
                 "state": "failed",
@@ -130,68 +130,100 @@ async def _run_crawl(user_id: int, site_id: int) -> None:
 async def trigger_crawl_all(
     user: CurrentUserSession, background: BackgroundTasks
 ) -> CrawlTriggerResponse:
-    """触发我的全部站点抓取（只抓我自己名下的）。
+    """开始/继续我的全部站点批量采集（持久化任务，可暂停/恢复）。
 
     force=True 跳过 cron 频率门槛——用户点了按钮就是明确意图，
     不该因为「还没到自动抓取时间」而什么都不发生。
+    状态落库（crawl_tasks），所以页面刷新甚至服务重启后仍能对上；
+    采集进行中可随时暂停，恢复后从剩余站点继续。
     """
-    from app.services.crawl_service import crawl_all_pending
+    from app.services import crawl_task
 
-    async def _run() -> None:
-        import logging
+    try:
+        body, task_id, site_ids = await crawl_task.start_task(user.id)
+    except crawl_task.CrawlControlError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
-        logger = logging.getLogger("ducircle.admin")
-        from app.services.crawl_status import set_status
-
-        await set_status(
-            user.id, {"state": "running", "crawled": 0, "new_posts": 0, "failed": 0}
-        )
-        try:
-            result = await crawl_all_pending(force=True)
-            await set_status(
-                user.id,
-                {
-                    "state": "done",
-                    "crawled": result.get("crawled", 0),
-                    "new_posts": result.get("new_posts", 0),
-                    "failed": 0,
-                },
-            )
-            logger.info(
-                "手动批量抓取完成：抓取 %d 个站点，新增 %d 篇",
-                result.get("crawled", 0), result.get("new_posts", 0),
-            )
-        except Exception as exc:  # noqa: BLE001
-            # 失败必须让用户看得见——否则又是「点了没反应」
-            logger.exception("手动批量抓取失败")
-            await set_status(
-                user.id,
-                {
-                    "state": "failed",
-                    "crawled": 0,
-                    "new_posts": 0,
-                    "failed": 1,
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
-
-    background.add_task(_run)
-    return CrawlTriggerResponse(ok=True, message="已触发全部站点抓取")
+    if task_id is not None:
+        background.add_task(crawl_task.run_crawl_task, task_id, user.id, site_ids)
+    return CrawlTriggerResponse(ok=True, message=body.get("message", "已触发全部站点抓取"))
 
 
-@router.get("/crawl-status", summary="最近一次抓取的状态")
+@router.post(
+    "/crawl/pause", response_model=CrawlTriggerResponse, summary="暂停当前批量采集任务"
+)
+async def pause_crawl(
+    user: CurrentUserSession,
+) -> CrawlTriggerResponse:
+    """暂停进行中的批量采集任务。
+
+    不打断已经在抓的站点（让它们抓完正常落库），只是不再发起新的站点抓取；
+    剩余站点被记住，恢复后从这些站点继续。重复暂停幂等成功；
+    任务未开始/已完成时返回 409 并说明原因。
+    """
+    from app.services import crawl_task
+
+    try:
+        body, _, _ = await crawl_task.pause_task(user.id)
+    except crawl_task.CrawlControlError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    return CrawlTriggerResponse(ok=True, message=body.get("message", "已暂停采集"))
+
+
+@router.post(
+    "/crawl/resume", response_model=CrawlTriggerResponse, summary="恢复已暂停的批量采集任务"
+)
+async def resume_crawl(
+    user: CurrentUserSession, background: BackgroundTasks
+) -> CrawlTriggerResponse:
+    """恢复已暂停的批量采集任务，从上次中断处继续。
+
+    重复恢复幂等成功；若原 worker 仍在等待（进程未重启），它会自行继续；
+    若 worker 已不在（服务重启过），这里重新安排后台执行剩余站点。
+    任务已完成/失败或从未开始时返回 409。
+    """
+    from app.services import crawl_task
+
+    try:
+        body, task_id, site_ids = await crawl_task.resume_task(user.id)
+    except crawl_task.CrawlControlError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    if task_id is not None:
+        background.add_task(crawl_task.run_crawl_task, task_id, user.id, site_ids)
+    return CrawlTriggerResponse(ok=True, message=body.get("message", "已恢复采集"))
+
+
+@router.get("/crawl-status", summary="批量采集任务的状态")
 async def crawl_status(user: CurrentUserSession) -> dict:
-    """手动抓取的进度与结果。
+    """批量采集任务的状态与进度。
 
-    前端轮询这个接口告诉用户「跑到哪了、成不成功」，
-    而不是只显示一句「已触发」就让人干等。
+    真源是数据库的 crawl_tasks 表（state: idle/running/paused/done/failed），
+    页面刷新、服务重启后仍一致；Redis 的 crawl:status 只做镜像，
+    仅在数据库里没有任何任务记录时作为兜底返回。
+    单站抓取（/sites/{id}/crawl）的状态走 /site-crawl-status，互不覆盖。
     """
+    from app.services import crawl_task
     from app.services.crawl_status import get_status
 
+    snap = await crawl_task.get_task_snapshot(user.id)
+    if snap.get("state") != "idle":
+        return snap
     status = await get_status(user.id)
-    if status is None:
-        return {"state": "idle"}
-    return status
+    return status if status is not None else {"state": "idle"}
+
+
+@router.get("/site-crawl-status", summary="单站抓取（抓取/重试按钮）的状态")
+async def site_crawl_status(user: CurrentUserSession) -> dict:
+    """单站「抓取 / 重试」按钮轮询的状态。
+
+    与批量采集任务的状态分开存（crawl:site:{user_id}），
+    避免单站抓取完成时把批量任务的状态覆盖成 done。
+    """
+    from app.services.crawl_status import get_single_status
+
+    status = await get_single_status(user.id)
+    return status if status is not None else {"state": "idle"}
 
 
 @router.get(

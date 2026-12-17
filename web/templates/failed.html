@@ -175,7 +175,7 @@ async function pollCrawlStatus(btn, tries = 0) {
     return;
   }
   try {
-    const s = await api('/api/admin/crawl-status');
+    const s = await api('/api/admin/site-crawl-status');
     if (s.state === 'running') {
       setTimeout(() => pollCrawlStatus(btn, tries + 1), 2000);
       return;
