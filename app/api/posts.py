@@ -118,7 +118,11 @@ class BatchDeleteIn(BaseModel):
 async def batch_delete_posts(
     payload: BatchDeleteIn, user: CurrentUserSession, db: DbSession
 ) -> dict:
-    """文章页勾选批量删除。
+    """文章页勾选批量删除（软删除）。
+
+    只写 deleted_at 标记，不物理删除：数据保留在库里，
+    但后台与前台接口都按 deleted_at IS NULL 过滤，不再展示。
+    采集流程也会跳过已标记的文章，不会重新采回来。
 
     用 POST 而非 DELETE，是因为 DELETE 带 JSON body 在部分代理/客户端上
     会被丢弃。租户归属由 ORM 过滤器保证：传别人的 ID 查不到，直接跳过。
@@ -130,8 +134,13 @@ async def batch_delete_posts(
         )
     ).scalars().all()
     deleted = len(posts)
-    for post in posts:
-        await db.delete(post)
+    if posts:
+        now = datetime.now()
+        for post in posts:
+            post.deleted_at = now
+        # 逐行 ORM 更新之外再显式 flush，保证响应返回时标记已写入会话，
+        # 后续同一请求内（或紧邻查询）不会读到旧状态。
+        await db.flush()
     return {"ok": True, "deleted": deleted, "requested": len(ids)}
 
 
@@ -139,12 +148,16 @@ async def batch_delete_posts(
 async def delete_post(
     post_id: int, user: CurrentUserSession, db: DbSession
 ) -> dict:
+    """单篇软删除：标记 deleted_at，保留数据，后台不再可查。"""
     post = (
-        await db.execute(select(Post).where(Post.id == post_id))
+        await db.execute(
+            select(Post).where(Post.id == post_id, Post.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     if post is None:
         raise HTTPException(status_code=404, detail="文章不存在")
-    await db.delete(post)
+    post.deleted_at = datetime.now()
+    await db.flush()
     return {"ok": True}
 
 
@@ -284,7 +297,9 @@ async def v1_stats(user: CurrentUserKey, db: DbSession) -> dict:
     ).scalar_one()
     summarized = (
         await db.execute(
-            select(func.count(Post.id)).where(Post.summary.is_not(None))
+            select(func.count(Post.id)).where(
+                Post.deleted_at.is_(None), Post.summary.is_not(None)
+            )
         )
     ).scalar_one()
     last_updated = (

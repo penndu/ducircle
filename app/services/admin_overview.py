@@ -115,8 +115,12 @@ async def build_admin_overview(db) -> dict:
             Post.summary_edited.is_(False),
             Post.summary_failed.is_(False),
         )
-        posts_failed = await count(Post, Post.summary_failed.is_(True))
-        posts_edited = await count(Post, Post.summary_edited.is_(True))
+        posts_failed = await count(
+            Post, Post.deleted_at.is_(None), Post.summary_failed.is_(True)
+        )
+        posts_edited = await count(
+            Post, Post.deleted_at.is_(None), Post.summary_edited.is_(True)
+        )
 
         # ---- 近 14 天文章收录趋势 ----
         post_trend_rows = (

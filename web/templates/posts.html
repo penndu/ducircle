@@ -264,7 +264,7 @@ async function batchDelete() {
   const ids = pickedIds();
   if (!ids.length) return showToast('先勾选要删除的文章', false);
   if (ids.length > 50) return showToast('一次最多 50 篇', false);
-  if (!confirm(`确定删除选中的 ${ids.length} 篇文章吗？此操作不可撤销。`)) return;
+  if (!confirm(`确定删除选中的 ${ids.length} 篇文章吗？删除后将不再展示，也无法在后台查看。`)) return;
 
   window._deleteRunning = true;
   updateBatch();
@@ -305,7 +305,7 @@ async function generateSummary(id, btn) {
 }
 
 async function deletePost(id) {
-  if (!confirm('确定删除这篇文章吗？')) return;
+  if (!confirm('确定删除这篇文章吗？删除后将不再展示，也无法在后台查看。')) return;
   try {
     await api(`/api/posts/${id}`, { method: 'DELETE' });
     flash('已删除 1 篇');

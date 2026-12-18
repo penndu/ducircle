@@ -625,41 +625,51 @@ async def save_crawl_result(session, site: Site, result: CrawlResult) -> int:
             # 先算就会用错站点的 id，指纹对不上，去重等于没做。
             ch = content_hash(parsed.guid, site_id=site_id)
 
-            # 用 scalars().first() 而不是 scalar_one_or_none()——
+            # 用 scalars().all() 而不是 scalar_one_or_none()——
             # 历史数据里可能存在重复的 guid_hash（唯一约束是后补的），
             # scalar_one_or_none() 遇到多行会直接抛 MultipleResultsFound，
             # 整个站点的抓取结果全丢。
+            #
+            # 注意查询**不能**过滤 deleted_at：软删除的文章行必须能被找到，
+            # 否则这里会当成「新文章」重新插入，删掉的文章又回来了。
+            # 找到后优先复用未删除的行；只有软删除行时直接跳过，
+            # 不刷新、不复活、不重复采集。
             existing = None
-            if ch is not None:
-                existing = (
-                    (
-                        await session.execute(
-                            select(Post)
-                            .where(
-                                Post.user_id == site.user_id,
-                                Post.content_hash == ch,
-                            )
-                            .order_by(Post.id)
-                        )
-                    )
+            soft_deleted_hit = False
+            for candidate_stmt in (
+                (
+                    select(Post)
+                    .where(Post.user_id == site.user_id, Post.content_hash == ch)
+                    .order_by(Post.deleted_at.is_not(None), Post.id)
+                    if ch is not None
+                    else None
+                ),
+                select(Post)
+                .where(Post.user_id == site.user_id, Post.guid_hash == gh)
+                .order_by(Post.deleted_at.is_not(None), Post.id),
+            ):
+                if candidate_stmt is None:
+                    continue
+                # 每条索引最多取两条就够：一条未删除优先，否则看是否软删。
+                # 用 first() 而不是 all()：多行历史数据不会抛异常，
+                # 也避免把整批重复行读进内存。
+                candidates = (
+                    (await session.execute(candidate_stmt.limit(2)))
                     .scalars()
-                    .first()
+                    .all()
                 )
-            if existing is None:
-                existing = (
-                    (
-                        await session.execute(
-                            select(Post)
-                            .where(
-                                Post.user_id == site.user_id,
-                                Post.guid_hash == gh,
-                            )
-                            .order_by(Post.id)
-                        )
-                    )
-                    .scalars()
-                    .first()
+                active = next(
+                    (p for p in candidates if p.deleted_at is None), None
                 )
+                if active is not None:
+                    existing = active
+                    break
+                if candidates:
+                    soft_deleted_hit = True
+
+            if existing is None and soft_deleted_hit:
+                # 用户已在后台删除过这篇文章：跳过，保持删除状态与原始数据。
+                continue
 
             if existing is not None:
                 # 已存在：只刷新可能变化的字段

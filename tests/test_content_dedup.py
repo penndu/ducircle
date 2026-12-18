@@ -288,6 +288,166 @@ class TestNewPostsCounting:
         await engine.dispose()
 
 
+class TestSoftDeletedSkip:
+    """已软删除的文章，采集时必须跳过，不能复活或重复插入。"""
+
+    @pytest.mark.asyncio
+    async def test_soft_deleted_article_is_not_recollected(self):
+        from datetime import datetime
+
+        from app.models import Base, Post, Site, User
+        from app.parser.base import CrawlResult, ParsedPost, ParsedSite
+        from app.services.crawler import save_crawl_result
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import StaticPool
+
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with factory() as db:
+            user = User(username="u1", password_hash="x")
+            db.add(user)
+            await db.flush()
+            site = Site(user_id=user.id, name="s", url="https://a.com",
+                        url_hash="h1")
+            db.add(site)
+            await db.flush()
+
+            result = CrawlResult(
+                url="https://a.com",
+                status="success",
+                strategy="feed",
+                site=ParsedSite(
+                    url="https://a.com",
+                    name="s",
+                    strategy="feed",
+                    posts=[
+                        ParsedPost(
+                            title="旧标题",
+                            link="https://a.com/post/2281/",
+                            strategy="feed",
+                            guid="wp:2281",
+                        )
+                    ],
+                ),
+            )
+
+            n1 = await save_crawl_result(db, site, result)
+            await db.commit()
+            assert n1 == 1
+            row = (await db.execute(select(Post))).scalars().one()
+            row.deleted_at = datetime.now()
+            await db.commit()
+            post_id = row.id
+
+            # 再次采集同一篇：应跳过，不新增、不复活
+            n2 = await save_crawl_result(db, site, result)
+            await db.commit()
+            assert n2 == 0
+
+            rows = (await db.execute(select(Post))).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].id == post_id
+            assert rows[0].deleted_at is not None
+            assert rows[0].title == "旧标题"
+
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_soft_deleted_and_active_same_article_prefers_active(self):
+        """同一篇文章有软删旧行 + 正常新行时，采集复用正常行。"""
+        from datetime import datetime
+
+        from app.models import Base, Post, Site, User
+        from app.parser.base import CrawlResult, ParsedPost, ParsedSite
+        from app.services.crawler import save_crawl_result
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import StaticPool
+
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with factory() as db:
+            user = User(username="u1", password_hash="x")
+            db.add(user)
+            await db.flush()
+            site = Site(user_id=user.id, name="s", url="https://a.com",
+                        url_hash="h1")
+            db.add(site)
+            await db.flush()
+
+            result = CrawlResult(
+                url="https://a.com",
+                status="success",
+                strategy="feed",
+                site=ParsedSite(
+                    url="https://a.com",
+                    name="s",
+                    strategy="feed",
+                    posts=[
+                        ParsedPost(
+                            title="新标题",
+                            link="https://a.com/post/2281/",
+                            strategy="feed",
+                            guid="wp:2281",
+                        )
+                    ],
+                ),
+            )
+            n1 = await save_crawl_result(db, site, result)
+            await db.commit()
+            assert n1 == 1
+            old = (await db.execute(select(Post))).scalars().one()
+            old.deleted_at = datetime.now()
+            await db.commit()
+
+            # 模拟历史遗留：同一 guid 又存在一条未删除行
+            db.add(Post(
+                user_id=user.id, site_id=site.id, title="正常标题",
+                link="https://a.com/post/2281/", guid_hash=old.guid_hash,
+                content_hash=old.content_hash,
+            ))
+            await db.commit()
+
+            n2 = await save_crawl_result(db, site, result)
+            await db.commit()
+            assert n2 == 0
+
+            rows = (await db.execute(select(Post).order_by(Post.id))).scalars().all()
+            assert len(rows) == 2
+            active = [p for p in rows if p.deleted_at is None]
+            assert len(active) == 1
+            assert active[0].title == "新标题"
+
+        await engine.dispose()
+
+
+class TestCleanupKeepsSoftDeleted:
+    def test_cleanup_no_longer_physically_deletes_soft_deleted_posts(self):
+        import inspect
+
+        from app.services.crawl_service import cleanup_expired
+
+        src = inspect.getsource(cleanup_expired)
+        assert "Post.deleted_at.is_not(None)" not in src, (
+            "软删除文章数据要保留，清理任务不能物理删除它们"
+        )
+
+
 class TestModelField:
     def test_content_hash_column_exists(self):
         from app.models.post import Post

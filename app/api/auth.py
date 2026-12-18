@@ -198,7 +198,9 @@ async def my_stats(user: CurrentUserSession, db: DbSession) -> dict:
         await db.execute(select(func.count(Site.id)))
     ).scalar_one()
     posts = (
-        await db.execute(select(func.count(Post.id)))
+        await db.execute(
+            select(func.count(Post.id)).where(Post.deleted_at.is_(None))
+        )
     ).scalar_one()
     return {
         "sites": sites,

@@ -184,7 +184,9 @@ async def trigger_summarize(
     from app.models import User as UserModel
 
     post = (
-        await db.execute(select(Post).where(Post.id == post_id))
+        await db.execute(
+            select(Post).where(Post.id == post_id, Post.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     if post is None:
         raise HTTPException(status_code=404, detail="文章不存在")
@@ -286,7 +288,9 @@ async def reset_summary(
 ) -> dict:
     """清除摘要以便重新生成。也会解锁人工修正状态。"""
     post = (
-        await db.execute(select(Post).where(Post.id == post_id))
+        await db.execute(
+            select(Post).where(Post.id == post_id, Post.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     if post is None:
         raise HTTPException(status_code=404, detail="文章不存在")
@@ -316,7 +320,9 @@ async def edit_summary(
     用户的判断优先于模型的判断。
     """
     post = (
-        await db.execute(select(Post).where(Post.id == post_id))
+        await db.execute(
+            select(Post).where(Post.id == post_id, Post.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     if post is None:
         raise HTTPException(status_code=404, detail="文章不存在")

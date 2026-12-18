@@ -618,7 +618,11 @@ async def summarize_single(user_id: int, post_id: int) -> dict:
     async with session_scope() as db, as_tenant_async(user_id):
         user = await db.get(User, user_id)
         post = await db.get(Post, post_id)
-        if user is None or post is None:
+        if (
+            user is None
+            or post is None
+            or getattr(post, "deleted_at", None) is not None
+        ):
             raise ValueError("用户或文章不存在")
 
         reasons: list[str] = []

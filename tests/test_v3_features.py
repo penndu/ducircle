@@ -357,7 +357,9 @@ class TestPostsSummaryTabsAndBatchDelete:
         factory, make_client = env
         c = make_client()
         await _register(c, "deluser")
-        ids = await self._seed(factory, 1, [("A", None), ("B", None), ("C", "摘要C")])
+        ids = await self._seed(factory, 1, [
+            ("软删甲", None), ("软删乙", None), ("保留丙", "摘要C")
+        ])
 
         r = await c.post("/api/posts/batch-delete", json={"post_ids": ids[:2]})
         assert r.status_code == 200, r.text
@@ -379,3 +381,53 @@ class TestPostsSummaryTabsAndBatchDelete:
         r2 = await c.post("/api/posts/batch-delete", json={"post_ids": foreign_ids})
         assert r2.status_code == 200
         assert r2.json()["deleted"] == 0
+
+        # 软删除：数据库行保留，只是 deleted_at 被标记
+        from app.models import Post
+
+        async with factory() as db:
+            rows = (await db.execute(select(Post).where(Post.id.in_(ids)))).scalars().all()
+            by_id = {p.id: p for p in rows}
+            assert len(rows) == 3
+            assert by_id[ids[0]].deleted_at is not None
+            assert by_id[ids[1]].deleted_at is not None
+            assert by_id[ids[2]].deleted_at is None
+            # 已删除的文章仍在库里，且原始内容保留
+            assert by_id[ids[0]].title == "软删甲"
+
+        # 单篇删除也走软删除；对已删除文章再次删除返回 404
+        r3 = await c.delete(f"/api/posts/{ids[2]}")
+        assert r3.status_code == 200, r3.text
+        async with factory() as db:
+            p2 = (await db.execute(select(Post).where(Post.id == ids[2]))).scalar_one()
+            assert p2.deleted_at is not None
+        r4 = await c.delete(f"/api/posts/{ids[2]}")
+        assert r4.status_code == 404
+
+        # 后台文章流与接口都不再展示已删除文章
+        html = (await c.get("/web/posts")).text
+        assert "共 0 篇" in html
+        assert "软删甲" not in html and "保留丙" not in html
+        api_list = await c.get("/api/posts")
+        assert api_list.status_code == 200
+        assert api_list.json() == []
+
+        # 后台统计口径也不包含已删除文章
+        stats = await c.get("/api/auth/stats")
+        assert stats.status_code == 200
+        assert stats.json()["posts"] == 0
+
+        # AI 操作已删除文章返回 404
+        r5 = await c.post(f"/api/ai/posts/{ids[0]}/summarize")
+        assert r5.status_code == 404
+        r6 = await c.post(f"/api/ai/posts/{ids[0]}/reset")
+        assert r6.status_code == 404
+
+        # 只读 API 不再返回已删除文章
+        api_key = (
+            await c.post("/api/auth/api-key/regenerate")
+        ).json()["api_key"]
+        v1 = await c.get("/v1/all", headers={"X-API-Key": api_key})
+        assert v1.status_code == 200
+        assert v1.json()["total"] == 0
+        assert v1.json()["data"] == []

@@ -221,14 +221,14 @@ class TestDuplicateGuidHandling:
 
     @pytest.mark.asyncio
     async def test_existing_post_lookup_tolerates_duplicates(self):
-        """查重复文章时用 first()，多行也只取一条。"""
+        """查重复文章不能因多行历史数据抛异常。"""
         from app.services.crawler import save_crawl_result
 
         code = self._code_lines(save_crawl_result)
         assert "scalar_one_or_none()" not in code, (
             "查重复文章仍用 scalar_one_or_none()，遇到重复行会抛异常"
         )
-        assert ".first()" in code
+        assert ".all()" in code, "多行历史数据应安全取出后筛选，不能只取 first 漏掉未删除行"
 
     @pytest.mark.asyncio
     async def test_resolve_site_id_tolerates_duplicates(self):

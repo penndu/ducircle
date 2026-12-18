@@ -401,21 +401,15 @@ async def cleanup_expired() -> dict:
     cutoff = datetime.now() - timedelta(days=settings.outdate_clean_days)
 
     async with session_scope() as db, no_tenant_filter_async():
-        # 只删软删除超过 7 天的记录，保留窗口给误删恢复
-        purge_cutoff = datetime.now() - timedelta(days=7)
-
-        # 1) 清理已被软删除且过期的文章
-        stale_posts = (
-            await db.execute(
-                select(Post).where(
-                    Post.deleted_at.is_not(None), Post.deleted_at < purge_cutoff
-                )
-            )
-        ).scalars().all()
-        for post in stale_posts:
-            await db.delete(post)
+        # 1) 软删除的文章**不再物理清理**。
+        #    文章删除是用户明确的「标记已删除、数据保留」行为，
+        #    采集流程也依赖这些标记跳过重复采集；物理删掉标记后
+        #    下一次采集会把文章重新采回来，等于删除失效。
+        #    因此这里保留软删除行，只做站点与日志清理。
+        stale_posts: list[Post] = []
 
         # 2) 清理软删除的站点（级联删掉其文章）
+        purge_cutoff = datetime.now() - timedelta(days=7)
         stale_sites = (
             await db.execute(
                 select(Site).where(
