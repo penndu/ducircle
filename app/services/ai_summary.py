@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import date
@@ -33,7 +34,9 @@ from app.models.user import SUMMARY_MODE_AUTO
 from app.services.extractor import (
     content_hash,
     extract_content,
+    is_spa_skeleton,
     needs_summary,
+    with_ssr_query,
 )
 from app.services.llm import LLMClient, LLMError, parse_summary_response
 from app.services.summary_status import set_status
@@ -439,8 +442,18 @@ async def _extract_content(post, site_url: str | None) -> str | None:
 
 
 async def _fetch_and_extract(link: str, site_url: str | None) -> str | None:
-    """抓取文章页面并抽取正文。"""
+    """抓取文章页面并抽取正文。
+
+    两条健壮性措施：
+    1. 网络抖动（超时 / 连接重置）按 ``crawl_retries`` 指数退避重试——
+       部分 CDN 会间歇性 10~20 秒无响应，单次请求会把文章永久判死。
+    2. 抽不出正文且页面是 SPA 骨架时，追加 ``?__ssr=1`` 强制 SSR 再取一次。
+       obaby@mars 这类 Nuxt 站点的文章页默认只返回 1.8KB 的
+       ``<div id="app"></div>``，trafilatura 必然 discard；SSR 参数能拿到
+       完整 HTML 正文。只对骨架页多发一次请求，不影响正常站点。
+    """
     settings = get_settings()
+    retries = max(1, getattr(settings, "crawl_retries", 3))
     try:
         async with httpx.AsyncClient(
             timeout=30,
@@ -450,13 +463,57 @@ async def _fetch_and_extract(link: str, site_url: str | None) -> str | None:
                 "Accept-Language": "zh-CN,zh;q=0.9",
             },
         ) as client:
-            resp = await client.get(link)
-            if resp.status_code >= 400:
+            resp = await _get_with_retry(client, link, retries)
+            if resp is None:
+                logger.warning("抓取正文失败 %s：重试 %d 次仍无响应", link, retries)
                 return None
-            return extract_content(resp.text, link)
-    except (httpx.HTTPError, Exception) as exc:  # noqa: BLE001
+            text = extract_content(resp.text, link)
+            if text:
+                return text
+            if not is_spa_skeleton(resp.text):
+                logger.info(
+                    "正文抽取失败 %s（HTTP %d，HTML %d 字节，非 SPA 骨架）",
+                    link, resp.status_code, len(resp.text),
+                )
+                return None
+
+            ssr_url = with_ssr_query(link)
+            logger.info("文章 %s 返回 SPA 骨架，尝试强制 SSR：%s", link, ssr_url)
+            ssr_resp = await _get_with_retry(client, ssr_url, retries)
+            if ssr_resp is None:
+                logger.warning("SSR 正文抓取失败 %s：重试 %d 次仍无响应", ssr_url, retries)
+                return None
+            text = extract_content(ssr_resp.text, link)
+            if text:
+                logger.info("SSR 正文抽取成功 %s（%d 字）", link, len(text))
+                return text
+            logger.warning(
+                "SSR 正文抽取仍失败 %s（HTTP %d，HTML %d 字节）",
+                ssr_url, ssr_resp.status_code, len(ssr_resp.text),
+            )
+            return None
+    except Exception as exc:  # noqa: BLE001
         logger.debug("抓取正文失败 %s: %s", link, exc)
         return None
+
+
+async def _get_with_retry(
+    client: httpx.AsyncClient, url: str, retries: int
+) -> httpx.Response | None:
+    """带指数退避的 GET；4xx 不重试，网络异常与 5xx 重试。"""
+    for attempt in range(retries):
+        try:
+            resp = await client.get(url)
+            if resp.status_code < 500:
+                return resp
+            logger.debug(
+                "抓取 %s 第 %d 次返回 HTTP %d", url, attempt + 1, resp.status_code
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("抓取 %s 第 %d 次失败: %s", url, attempt + 1, exc)
+        if attempt < retries - 1:
+            await asyncio.sleep(0.5 * (attempt + 1))
+    return None
 
 
 async def summarize_pending_for_user(

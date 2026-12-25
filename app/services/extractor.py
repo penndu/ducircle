@@ -16,6 +16,39 @@ from app.core.config import get_settings
 
 logger = logging.getLogger("ducircle.extract")
 
+# Nuxt / 前端 SPA 强制服务端渲染的查询参数。
+# obaby@mars（zhongxiaojie.com / .cn）的 robots.txt 明确列出 `Disallow: /*__ssr=`，
+# 说明站点支持用 `?__ssr=1` 强制 SSR：普通文章页只有 1.8KB 的 <div id="app"></div>
+# 骨架，加上这个参数后才会返回含 <div class="entry-content"> 的完整 HTML。
+SSR_QUERY = "__ssr=1"
+
+
+def is_spa_skeleton(html: str) -> bool:
+    """判断响应是不是「前端 SPA 骨架页」（静态 HTML 里没有文章正文）。
+
+    只认小体积 + 空挂载点 / 小体积脚本页，避免把正常的短文章误判成骨架。
+    """
+    if not html or len(html) > 12000:
+        return False
+    if re.search(
+        r'<div[^>]+id=["\'](app|root|__nuxt|__next)["\'][^>]*>\s*</div>',
+        html,
+        re.I,
+    ):
+        return True
+    # 小体积脚本页，且没有成段正文——避免把正常的短文章误判成骨架
+    return (
+        "<script" in html
+        and len(html) < 4000
+        and not re.search(r"<p[^>]*>[^<]{40,}", html, re.I)
+    )
+
+
+def with_ssr_query(url: str) -> str:
+    """给 URL 追加 SSR 参数，保留已有 query。"""
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{SSR_QUERY}"
+
 
 def extract_content(html: str, url: str | None = None) -> str | None:
     """从 HTML 抽取正文纯文本。失败返回 None。
